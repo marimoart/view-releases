@@ -1,0 +1,27 @@
+name: Publish MARIMOART View 0.6.0
+on:
+  push:
+    branches: [main]
+    paths: ['dist/v0.6.0/READY']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and publish both installers
+        working-directory: dist/v0.6.0
+        run: |
+          set -euo pipefail
+          sha256sum --check <<'HASHES'
+          d4914d70ea8e8d58d1fef26843cff16ccdc6d81c34d2191eec68a986e78aebdd  MARIMOART-View-0.6.0-macOS-Universal.zip
+          95e2eb17fbea9b47ed086b18455ce099c562b7865cd225ee122d8b1914ac6033  MARIMOART-View-Setup-0.6.0-x64.exe
+          HASHES
+          gh release create v0.6.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MARIMOART View 0.6.0" --notes "Отдельный экран настроек, адаптивное сравнение снимков, центрирование галереи и системный выбор папки в Windows. Windows x64 с WebView2 и macOS 13+ (Intel и Apple Silicon). Тестовые сборки без подписи издателя." MARIMOART-View-0.6.0-macOS-Universal.zip MARIMOART-View-Setup-0.6.0-x64.exe
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name, (.assets[] | [.name,.size,.digest,.browser_download_url])'
