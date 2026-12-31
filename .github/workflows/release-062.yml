@@ -1,0 +1,107 @@
+name: MARIMOART View 0.6.2
+on:
+  push:
+    branches: [main]
+    paths: ['dist/v0.6.2/READY']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check installer, in-place replacement and restart
+        working-directory: dist/v0.6.2
+        run: |
+          $setup = (Resolve-Path MARIMOART-View-Setup-0.6.2-x64.exe).Path
+          if ((Get-FileHash $setup).Hash -ne '24ba1f12f1613b98f503ad86f6aeede2efed697c5cbdc47a29e16956c8e84cfa') { throw 'Checksum' }
+          foreach ($i in 1,2) {
+            $p = Start-Process $setup -ArgumentList '/S /UPDATE' -PassThru
+            if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Install failed' }
+            Start-Sleep 4
+            $view = Get-Process -Name View -ErrorAction Stop | Where-Object Path -eq "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+            if (!$view) { throw 'Restart failed' }
+            $view | Stop-Process
+            Start-Sleep 2
+          }
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Universal app and build drag-to-install disk image
+        working-directory: dist/v0.6.2
+        run: |
+          set -euo pipefail
+          echo "1f46f019af4f8bfd0168f3cb6638e9bbdae73af6486d5d1996bcb0f9bb002053  ../v0.6.1/MARIMOART-View-0.6.1-macOS-Universal.zip" | shasum -a 256 -c -
+          mkdir image
+          ditto -x -k ../v0.6.1/MARIMOART-View-0.6.1-macOS-Universal.zip image
+          app="image/MARIMOART View.app"
+          codesign --verify --strict --all-architectures --verbose "$app"
+          lipo "$app/Contents/MacOS/MARIMOART View" -verify_arch arm64 x86_64
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = 0.6.1
+          ln -s /Applications image/Applications
+          dmg=MARIMOART-View-0.6.1-macOS-Universal.dmg
+          hdiutil create -volname "MARIMOART View" -srcfolder image -format UDZO -fs HFS+ "$dmg"
+          hdiutil verify "$dmg"
+          "$app/Contents/MacOS/MARIMOART View" &
+          pid=$!
+          sleep 5
+          kill -0 "$pid"
+          kill "$pid"
+          mv image image61
+          echo "81d0c0e3c5326452aba82c5182222e732a10d0a066a8c27da45ffd8684379e3d  MARIMOART-View-0.6.2-macOS-Universal.zip" | shasum -a 256 -c -
+          mkdir image
+          ditto -x -k MARIMOART-View-0.6.2-macOS-Universal.zip image
+          app="image/MARIMOART View.app"
+          codesign --verify --strict --all-architectures --verbose "$app"
+          lipo "$app/Contents/MacOS/MARIMOART View" -verify_arch arm64 x86_64
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = 0.6.2
+          ln -s /Applications image/Applications
+          dmg=MARIMOART-View-0.6.2-macOS-Universal.dmg
+          hdiutil create -volname "MARIMOART View" -srcfolder image -format UDZO -fs HFS+ "$dmg"
+          hdiutil verify "$dmg"
+          "$app/Contents/MacOS/MARIMOART View" &
+          pid=$!
+          sleep 5
+          kill -0 "$pid"
+          kill "$pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-dmg
+          path: dist/v0.6.2/*.dmg
+          retention-days: 1
+  publish:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-dmg
+          path: dist/v0.6.2
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: dist/v0.6.2
+        run: |
+          set -euo pipefail
+          echo "81d0c0e3c5326452aba82c5182222e732a10d0a066a8c27da45ffd8684379e3d  MARIMOART-View-0.6.2-macOS-Universal.zip" | sha256sum -c -
+          echo "24ba1f12f1613b98f503ad86f6aeede2efed697c5cbdc47a29e16956c8e84cfa  MARIMOART-View-Setup-0.6.2-x64.exe" | sha256sum -c -
+          if ! gh release view v0.6.1 --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "989db4bc2a19dcf1e3e85d9bba1d74e77fe23118d4ba9800e34c3be6e22a3487  ../v0.6.1/MARIMOART-View-Setup-0.6.1-x64.exe" | sha256sum -c -
+            echo "1f46f019af4f8bfd0168f3cb6638e9bbdae73af6486d5d1996bcb0f9bb002053  ../v0.6.1/MARIMOART-View-0.6.1-macOS-Universal.zip" | sha256sum -c -
+            gh release create v0.6.1 --repo "$GITHUB_REPOSITORY" --target "2f4d7f78be5ece74205c4e3671214fd39bcc16ed" --title "MARIMOART View 0.6.1" --notes "Обновление и перезапуск из настроек. Установка на Mac через DMG, на Windows через EXE. Тестовые сборки без подписи издателя и нотариального заверения Apple." MARIMOART-View-0.6.1-macOS-Universal.dmg ../v0.6.1/MARIMOART-View-Setup-0.6.1-x64.exe ../v0.6.1/MARIMOART-View-0.6.1-macOS-Universal.zip
+          fi
+          gh release create v0.6.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MARIMOART View 0.6.2" --notes "Настройки → Просмотр → Просвет между фотографиями. По умолчанию 6 px, доступно от 0 до 24 px. Для ручной установки закройте предыдущую версию. На Mac откройте DMG и перетащите MARIMOART View в Программы. ZIP предназначен для механизма обновления. В Windows запустите Setup EXE. Начиная с 0.6.1 следующие обновления устанавливаются кнопкой «Обновить и перезапустить» в настройках. Временные оценки и вкладки при перезапуске не сохраняются. Тестовые сборки без подписи издателя и нотариального заверения Apple." MARIMOART-View-0.6.2-macOS-Universal.dmg MARIMOART-View-Setup-0.6.2-x64.exe MARIMOART-View-0.6.2-macOS-Universal.zip
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name, (.assets[] | [.name,.size,.digest,.browser_download_url])'
