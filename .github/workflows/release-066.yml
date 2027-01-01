@@ -1,0 +1,59 @@
+name: MARIMOART View 0.6.6
+on:
+  push:
+    branches: [main]
+    paths: ['dist/v0.6.6/READY']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check installer, in-place replacement and restart
+        working-directory: dist/v0.6.6
+        run: |
+          $setup = (Resolve-Path MARIMOART-View-Setup-0.6.6-x64.exe).Path
+          if ((Get-FileHash $setup).Hash -ne '0ab98df0c66321fc2995da638df12049a27e6622b107e154cbf19f48541fd2db') { throw 'Checksum' }
+          $install = "$env:LOCALAPPDATA\Programs\MARIMOART View"
+          foreach ($mode in '/UPDATE','/CLOSE','/UPDATE') {
+            $p = Start-Process $setup -ArgumentList "/S $mode" -PassThru
+            if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Install failed' }
+            if ((Get-FileHash "$install\View.exe").Hash -ne 'b6cd64ec24d3edcad88eb27d99458d20eebdebdad59a6ce995bee909cacf533f') { throw 'View.exe mismatch' }
+            if ((Get-FileHash "$install\turbojpeg.dll").Hash -ne '6a6b7479e15d06ae1f2d67cd8899416c9450ef7e2b9efbbbee4185e43228cba6') { throw 'Decoder mismatch' }
+            Start-Sleep 4
+            if ($mode -eq '/CLOSE') {
+              if (Get-Process -Name View -ErrorAction SilentlyContinue) { throw 'Unexpected restart' }
+              continue
+            }
+            $view = Get-Process -Name View -ErrorAction Stop | Where-Object Path -eq "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+            if (!$view) { throw 'Restart failed' }
+            $view | Stop-Process
+            Start-Sleep 2
+          }
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: dist/v0.6.6
+        run: |
+          set -euo pipefail
+          echo "671354a06ddbb0cce56ec82a0838a56d536d4821b1a46ca89bf8c70d03cf588a  MARIMOART-View-0.6.6-macOS-Universal.zip" | sha256sum -c -
+          echo "0ab98df0c66321fc2995da638df12049a27e6622b107e154cbf19f48541fd2db  MARIMOART-View-Setup-0.6.6-x64.exe" | sha256sum -c -
+          echo "9c51e281a794f1be93eafd8c137045ba8f9cab5f29c35d3a1c63c4a3b114e5c7  MARIMOART-View-0.6.6-macOS-Universal.dmg" | sha256sum -c -
+          unzip -t MARIMOART-View-0.6.6-macOS-Universal.zip
+          if gh release view v0.6.6 --repo "$GITHUB_REPOSITORY" >/dev/null; then exit 0; fi
+          gh release create v0.6.6 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MARIMOART View 0.6.6" --latest --notes-file READY MARIMOART-View-0.6.6-macOS-Universal.dmg MARIMOART-View-Setup-0.6.6-x64.exe MARIMOART-View-0.6.6-macOS-Universal.zip
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name, (.assets[] | [.name,.size,.digest,.browser_download_url])'
