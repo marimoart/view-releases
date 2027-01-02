@@ -1,0 +1,210 @@
+name: MARIMOART View 0.7.21
+on:
+  push:
+    branches: [main]
+    paths: ['dist/v0.7.21/READY']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check installer, in-place replacement and restart
+        working-directory: dist/v0.7.21
+        run: |
+          $setup = (Resolve-Path MARIMOART-View-Setup-0.7.21-x64.exe).Path
+          if ((Get-FileHash $setup).Hash -ne '4f1d6a0fa82d67de84a1716bbb8e03fdd7a2d04f562ddd4054feee71eac40f55') { throw 'Checksum' }
+          $install = "$env:LOCALAPPDATA\Programs\MARIMOART View"
+          foreach ($mode in '/UPDATE','/CLOSE','/UPDATE') {
+            $p = Start-Process $setup -ArgumentList "/S $mode" -PassThru
+            if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Install failed' }
+            if ((Get-FileHash "$install\View.exe").Hash -ne 'a856970b0eed17a3913b0e47112c4c710d842615a07c1e2dab36c8061b3d720a') { throw 'View.exe mismatch' }
+            if ((Get-FileHash "$install\turbojpeg.dll").Hash -ne '6a6b7479e15d06ae1f2d67cd8899416c9450ef7e2b9efbbbee4185e43228cba6') { throw 'Decoder mismatch' }
+            Start-Sleep 4
+            if ($mode -eq '/CLOSE') {
+              if (Get-Process -Name View -ErrorAction SilentlyContinue) { throw 'Unexpected restart' }
+              continue
+            }
+            $view = Get-Process -Name View -ErrorAction Stop | Where-Object Path -eq "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+            if (!$view) { throw 'Restart failed' }
+            $view | Stop-Process
+            Start-Sleep 2
+          }
+      - name: Check that the window returns to its place
+        run: |
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public struct R { public int L, T, Rt, B; }
+          public static class Win {
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+            [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+          }
+          '@
+          $file = "$env:LOCALAPPDATA\MARIMOART View\window.json"
+          $exe = "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+          function Open-View {
+            $p = Start-Process $exe -PassThru
+            for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.MainWindowHandle -ne 0) { break } }
+            if ($p.MainWindowHandle -eq 0) { throw 'No window' }
+            Start-Sleep 4
+            return $p
+          }
+          function Where-View($p) {
+            $r = New-Object R; [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+            return "$($r.L),$($r.T),$($r.Rt - $r.L),$($r.B - $r.T),$([Win]::IsZoomed($p.MainWindowHandle))"
+          }
+          function Close-View($p) {
+            $p.CloseMainWindow() | Out-Null
+            if (!$p.WaitForExit(20000)) { $p | Stop-Process; throw 'Does not close' }
+          }
+          if (Test-Path $file) { Remove-Item $file }
+          $p = Open-View; $now = Where-View $p; "first start: $now"; if ($now.StartsWith('-')) { throw 'First window is off the screen' }
+          [Win]::SetWindowPos($p.MainWindowHandle, 0, 40, 30, 800, 560, 20) | Out-Null; Start-Sleep 1
+          Close-View $p; Get-Content $file
+          $p = Open-View; $now = Where-View $p; "moved: $now"
+          if ($now -ne '40,30,800,560,False') { throw 'Place is lost' }
+          [Win]::ShowWindow($p.MainWindowHandle, 3) | Out-Null; Start-Sleep 1
+          Close-View $p; Get-Content $file
+          $p = Open-View; $now = Where-View $p; "maximized: $now"
+          if (!$now.EndsWith('True')) { throw 'Not maximized' }
+          [Win]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; Start-Sleep 1
+          $now = Where-View $p; "restored: $now"
+          if ($now -ne '40,30,800,560,False') { throw 'Size before maximizing is lost' }
+          Close-View $p
+          '{"X":9000,"Y":9000,"W":700,"H":500}' | Set-Content $file
+          $p = Open-View; $now = Where-View $p; "monitor gone: $now"
+          $n = $now.Split(',')
+          if ([int]$n[0] -lt 0 -or [int]$n[0] -gt 400 -or [int]$n[1] -lt 0 -or [int]$n[1] -gt 400 -or $n[2] -ne '700') { throw 'Window is not on the screen' }
+          Close-View $p
+      - name: Drag photos from the program into Explorer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public static class Hand {
+            [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+            [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            public static void To(double x, double y) { mouse_event(0x8001, (int)((x * 65536 + 32768) / GetSystemMetrics(0)), (int)((y * 65536 + 32768) / GetSystemMetrics(1)), 0, UIntPtr.Zero); System.Threading.Thread.Sleep(25); }
+            public static void Down() { mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(150); }
+            public static void Up() { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+          }
+          '@
+          $conf = "$env:LOCALAPPDATA\MARIMOART View"
+          $exe = "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+          $drive = if (Test-Path 'D:\') { 'D:' } else { 'C:' }
+          $from = "$drive\Drag from"; $to = 'C:\Drag to'
+          New-Item -ItemType Directory -Force $from, $to | Out-Null
+          foreach ($n in 1, 2, 3) {
+            $b = New-Object Drawing.Bitmap 900, 600; $g = [Drawing.Graphics]::FromImage($b)
+            $g.Clear([Drawing.Color]::FromArgb(60 * $n, 120, 200)); $g.Dispose()
+            $b.Save("$from\$n.jpg", [Drawing.Imaging.ImageFormat]::Jpeg); $b.Dispose()
+          }
+          $screen = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; "screen: $screen"
+          Invoke-Item $to; Start-Sleep 5
+          $folder = (New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.LocationURL -like '*Drag*to*' } | Select-Object -First 1
+          if (!$folder) { throw 'No Explorer window' }
+          $half = 640
+          $folder.Left = $half; $folder.Top = 0; $folder.Width = $screen.Width - $half; $folder.Height = 620; Start-Sleep 1
+          "explorer: $($folder.Left),$($folder.Top),$($folder.Width),$($folder.Height)"
+          function Files($d) { (Get-ChildItem $d -File | Sort-Object Name | ForEach-Object Name) -join ',' }
+          function Open-View($move, $sel) {
+            @{ tabs = @(@{ path = $from; title = 'Drag from'; sel = @($sel | ForEach-Object { "$from\$_" }) }); active = $from; dragMove = $move } | ConvertTo-Json -Depth 5 | ForEach-Object { [IO.File]::WriteAllText("$conf\session.json", $_) }
+            [IO.File]::WriteAllText("$conf\window.json", "{`"X`":0,`"Y`":0,`"W`":$half,`"H`":620}")
+            $p = Start-Process $exe -PassThru
+            for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.MainWindowHandle -ne 0) { break } }
+            [Hand]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+            return $p
+          }
+          function Find-Photo($p, $name) {
+            $c = New-Object Windows.Automation.AndCondition (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty, $name)), (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Image))
+            return [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).FindFirst([Windows.Automation.TreeScope]::Descendants, $c)
+          }
+          function Drag-Photo($p, $name) {
+            $photo = $null
+            for ($i = 0; $i -lt 40 -and !$photo; $i++) { Start-Sleep 1; $photo = Find-Photo $p $name }
+            if (!$photo) {
+              [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) | Select-Object -First 60 | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName) $($_.Current.Name)" } | Out-Host
+              throw "No $name in the grid"
+            }
+            Start-Sleep 2
+            $r = (Find-Photo $p $name).Current.BoundingRectangle; "$name at $r" | Out-Host
+            $x = $r.X + $r.Width / 2; $y = $r.Y + $r.Height / 2; $tx = $screen.Width - 70; $ty = 470
+            [Hand]::To($x, $y); Start-Sleep -Milliseconds 300; [Hand]::Down()
+            foreach ($d in 2, 5, 9, 14, 20) { [Hand]::To($x + $d, $y + $d / 2) }
+            Start-Sleep 2
+            foreach ($k in 1..25) { [Hand]::To($x + 20 + ($tx - $x - 20) * $k / 25, $y + ($ty - $y) * $k / 25) }
+            Start-Sleep 1; [Hand]::To($tx + 2, $ty + 2); Start-Sleep 1; [Hand]::Up()
+          }
+          function Wait-Files($a, $b, $why) {
+            for ($i = 0; $i -lt 20; $i++) { Start-Sleep 1; if ((Files $from) -eq $a -and (Files $to) -eq $b) { "$why`: from [$(Files $from)], to [$(Files $to)]" | Out-Host; return } }
+            throw "$why failed: from [$(Files $from)], to [$(Files $to)]"
+          }
+          $p = Open-View $true @('1.jpg', '2.jpg')
+          Drag-Photo $p '1.jpg'
+          Wait-Files '3.jpg' '1.jpg,2.jpg' 'moved'
+          $left = $false
+          for ($i = 0; $i -lt 20 -and !$left; $i++) { Start-Sleep 1; $left = !(Find-Photo $p '1.jpg') }
+          if (!$left) { throw 'The grid still shows the moved photo' }
+          if (!(Find-Photo $p '3.jpg')) { throw 'The grid lost the other photo' }
+          'the grid follows'
+          $p.CloseMainWindow() | Out-Null
+          if (!$p.WaitForExit(20000)) { $p | Stop-Process; throw 'Does not close after a drag' }
+          $p = Open-View $false @()
+          Drag-Photo $p '3.jpg'
+          Wait-Files '3.jpg' '1.jpg,2.jpg,3.jpg' 'copied'
+          $p.CloseMainWindow() | Out-Null
+          if (!$p.WaitForExit(20000)) { $p | Stop-Process; throw 'Does not close after a drag' }
+          $folder.Quit()
+      - name: Put a stand-in for Photoshop
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Stand in'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $dir 'Photoshop.exe') -TypeDefinition 'using System; using System.IO; class P { static void Main(string[] a) { File.WriteAllText(Environment.GetEnvironmentVariable("VIEW_STANDIN"), String.Join("\n", a) + "\n"); } }'
+          foreach ($v in @(@('90.0', $dir), @('200.0', ($dir + '\')), @('210.0', 'C:\Gone\'))) {
+            $key = "HKLM:\SOFTWARE\Adobe\Photoshop\$($v[0])"
+            New-Item -Force $key | Out-Null
+            New-ItemProperty $key -Name ApplicationPath -Value $v[1] | Out-Null
+          }
+      - name: Check file operations on Windows
+        env:
+          VIEW_STANDIN: ${{ runner.temp }}\opened.txt
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'report.txt'
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe" -ArgumentList '--self-test',"`"$report`"" -PassThru
+          if (!$p.WaitForExit(60000)) { $p | Stop-Process; throw 'Self-check hangs' }
+          Get-Content $report -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw 'Self-check failed' }
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: dist/v0.7.21
+        run: |
+          set -euo pipefail
+          echo "ac976246bc393fd898910d66457eacd00ed5ab53adbf8d80a181b85ba0d463d1  MARIMOART-View-0.7.21-macOS-Universal.zip" | sha256sum -c -
+          echo "4f1d6a0fa82d67de84a1716bbb8e03fdd7a2d04f562ddd4054feee71eac40f55  MARIMOART-View-Setup-0.7.21-x64.exe" | sha256sum -c -
+          echo "9c5082488d1e16aacb8ac532e7a330cb6d3e53f278f47c7302cb4a0f5483194e  MARIMOART-View-0.7.21-macOS-Universal.dmg" | sha256sum -c -
+          unzip -t MARIMOART-View-0.7.21-macOS-Universal.zip
+          if gh release view v0.7.21 --repo "$GITHUB_REPOSITORY" >/dev/null; then exit 0; fi
+          gh release create v0.7.21 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MARIMOART View 0.7.21" --latest --notes-file READY MARIMOART-View-0.7.21-macOS-Universal.dmg MARIMOART-View-Setup-0.7.21-x64.exe MARIMOART-View-0.7.21-macOS-Universal.zip
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name, (.assets[] | [.name,.size,.digest,.browser_download_url])'
+
