@@ -1,0 +1,80 @@
+name: MARIMOART View 0.7.11
+on:
+  push:
+    branches: [main]
+    paths: ['dist/v0.7.11/READY']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check installer, in-place replacement and restart
+        working-directory: dist/v0.7.11
+        run: |
+          $setup = (Resolve-Path MARIMOART-View-Setup-0.7.11-x64.exe).Path
+          if ((Get-FileHash $setup).Hash -ne '333214b635fa093769ff4e69b91fd80035a9e600d45d3b5de3fb4bff98a36fba') { throw 'Checksum' }
+          $install = "$env:LOCALAPPDATA\Programs\MARIMOART View"
+          foreach ($mode in '/UPDATE','/CLOSE','/UPDATE') {
+            $p = Start-Process $setup -ArgumentList "/S $mode" -PassThru
+            if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Install failed' }
+            if ((Get-FileHash "$install\View.exe").Hash -ne 'b0ec676036e6afa497a8e3185019460ac320c35ef89d6b30c391a73d00308868') { throw 'View.exe mismatch' }
+            if ((Get-FileHash "$install\turbojpeg.dll").Hash -ne '6a6b7479e15d06ae1f2d67cd8899416c9450ef7e2b9efbbbee4185e43228cba6') { throw 'Decoder mismatch' }
+            Start-Sleep 4
+            if ($mode -eq '/CLOSE') {
+              if (Get-Process -Name View -ErrorAction SilentlyContinue) { throw 'Unexpected restart' }
+              continue
+            }
+            $view = Get-Process -Name View -ErrorAction Stop | Where-Object Path -eq "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+            if (!$view) { throw 'Restart failed' }
+            $view | Stop-Process
+            Start-Sleep 2
+          }
+      - name: Put a stand-in for Photoshop
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Stand in'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $dir 'Photoshop.exe') -TypeDefinition 'using System; using System.IO; class P { static void Main(string[] a) { File.WriteAllText(Environment.GetEnvironmentVariable("VIEW_STANDIN"), String.Join("\n", a) + "\n"); } }'
+          foreach ($v in @(@('90.0', $dir), @('200.0', ($dir + '\')), @('210.0', 'C:\Gone\'))) {
+            $key = "HKLM:\SOFTWARE\Adobe\Photoshop\$($v[0])"
+            New-Item -Force $key | Out-Null
+            New-ItemProperty $key -Name ApplicationPath -Value $v[1] | Out-Null
+          }
+      - name: Check file operations on Windows
+        env:
+          VIEW_STANDIN: ${{ runner.temp }}\opened.txt
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'report.txt'
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe" -ArgumentList '--self-test',"`"$report`"" -PassThru
+          if (!$p.WaitForExit(60000)) { $p | Stop-Process; throw 'Self-check hangs' }
+          Get-Content $report -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw 'Self-check failed' }
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: dist/v0.7.11
+        run: |
+          set -euo pipefail
+          echo "10ca3ffb14d641f61deac3fd217d578c5c595c7e1064d658c7b04537e2824334  MARIMOART-View-0.7.11-macOS-Universal.zip" | sha256sum -c -
+          echo "333214b635fa093769ff4e69b91fd80035a9e600d45d3b5de3fb4bff98a36fba  MARIMOART-View-Setup-0.7.11-x64.exe" | sha256sum -c -
+          echo "be19b2987c1cb19c47f8066ca9dbe36a1f1a146c7d8c0bee93efc1e025eb2975  MARIMOART-View-0.7.11-macOS-Universal.dmg" | sha256sum -c -
+          unzip -t MARIMOART-View-0.7.11-macOS-Universal.zip
+          if gh release view v0.7.11 --repo "$GITHUB_REPOSITORY" >/dev/null; then exit 0; fi
+          gh release create v0.7.11 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MARIMOART View 0.7.11" --latest --notes-file READY MARIMOART-View-0.7.11-macOS-Universal.dmg MARIMOART-View-Setup-0.7.11-x64.exe MARIMOART-View-0.7.11-macOS-Universal.zip
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name, (.assets[] | [.name,.size,.digest,.browser_download_url])'
+
