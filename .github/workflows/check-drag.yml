@@ -1,0 +1,209 @@
+name: Check dragging on Windows
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-drag.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check installer, in-place replacement and restart
+        working-directory: dist/v0.7.22
+        run: |
+          $setup = (Resolve-Path MARIMOART-View-Setup-0.7.22-x64.exe).Path
+          if ((Get-FileHash $setup).Hash -ne 'b0b1317f4dce91fb36ecedfa3ff41d7645456a95821021774ad7671702bad375') { throw 'Checksum' }
+          $install = "$env:LOCALAPPDATA\Programs\MARIMOART View"
+          foreach ($mode in '/UPDATE','/CLOSE','/UPDATE') {
+            $p = Start-Process $setup -ArgumentList "/S $mode" -PassThru
+            if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Install failed' }
+            if ((Get-FileHash "$install\View.exe").Hash -ne '56488e6d9c7d9021142a5c83c2ace11a589e520a94c976c9b3561f6ade764fb6') { throw 'View.exe mismatch' }
+            if ((Get-FileHash "$install\turbojpeg.dll").Hash -ne '6a6b7479e15d06ae1f2d67cd8899416c9450ef7e2b9efbbbee4185e43228cba6') { throw 'Decoder mismatch' }
+            Start-Sleep 4
+            if ($mode -eq '/CLOSE') {
+              if (Get-Process -Name View -ErrorAction SilentlyContinue) { throw 'Unexpected restart' }
+              continue
+            }
+            $view = Get-Process -Name View -ErrorAction Stop | Where-Object Path -eq "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+            if (!$view) { throw 'Restart failed' }
+            $view | Stop-Process
+            Start-Sleep 2
+          }
+      - name: Drag photos from the program into Explorer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+          Add-Type @'
+          using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+          public static class Hand {
+            [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public int pad; public int dx, dy; public uint data, flags, time; public uint pad2; public IntPtr extra; }
+            [StructLayout(LayoutKind.Sequential)] public struct Pt { public int X, Y; }
+            [StructLayout(LayoutKind.Sequential)] public struct Rc { public int L, T, R, B; }
+            delegate bool Each(IntPtr h, IntPtr p);
+            [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, Input[] i, int size);
+            [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
+            [DllImport("user32.dll", SetLastError = true)] static extern bool GetCursorPos(out Pt p);
+            [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Pt p);
+            [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] static extern bool EnumWindows(Each e, IntPtr p);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rc r);
+            [DllImport("user32.dll")] static extern short GetAsyncKeyState(int k);
+            [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
+            public static List<string> Notes = new List<string>();
+            static string Name(IntPtr h) { var c = new StringBuilder(80); var t = new StringBuilder(80); GetClassName(h, c, 80); GetWindowText(h, t, 80); return c + " '" + t + "'"; }
+            static void Send(uint flags, int x, int y) {
+              var i = new Input { type = 0, dx = x, dy = y, flags = flags };
+              uint n = SendInput(1, new[] { i }, Marshal.SizeOf(typeof(Input)));
+              if (n != 1) Notes.Add("SendInput " + flags.ToString("x") + " failed, error " + Marshal.GetLastWin32Error());
+            }
+            public static void Look(string why) {
+              Pt p; bool ok = GetCursorPos(out p); IntPtr h = WindowFromPoint(p);
+              Notes.Add(why + ": pointer " + (ok ? p.X + "," + p.Y : "unknown, error " + Marshal.GetLastWin32Error()) + " over " + Name(h) + " in " + Name(GetAncestor(h, 2)) + ", button " + (GetAsyncKeyState(1) < 0 ? "down" : "up") + ", front " + Name(GetForegroundWindow()));
+            }
+            public static void To(double x, double y) { Send(0x8001, (int)((x * 65536 + 32768) / GetSystemMetrics(0)), (int)((y * 65536 + 32768) / GetSystemMetrics(1))); System.Threading.Thread.Sleep(30); }
+            public static void Down() { Send(2, 0, 0); System.Threading.Thread.Sleep(200); }
+            public static void Up() { Send(4, 0, 0); }
+            public static void Front(IntPtr h) { SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x43); SetForegroundWindow(h); }
+            public static string Windows() {
+              var s = new StringBuilder("input " + Marshal.SizeOf(typeof(Input)) + " bytes, windows from the top:\n");
+              EnumWindows((h, p) => { Rc r; if (IsWindowVisible(h) && GetWindowRect(h, out r) && r.R > r.L) s.AppendLine("  " + Name(h) + " " + r.L + "," + r.T + " " + (r.R - r.L) + "x" + (r.B - r.T)); return true; }, IntPtr.Zero);
+              return s.ToString();
+            }
+          }
+          '@
+          $conf = "$env:LOCALAPPDATA\MARIMOART View"
+          $exe = "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+          $drive = if (Test-Path 'D:\') { 'D:' } else { 'C:' }
+          $from = "$drive\Drag from"; $to = 'C:\Drag to'
+          New-Item -ItemType Directory -Force $from, $to | Out-Null
+          foreach ($n in 1, 2, 3) {
+            $b = New-Object Drawing.Bitmap 900, 600; $g = [Drawing.Graphics]::FromImage($b)
+            $g.Clear([Drawing.Color]::FromArgb(60 * $n, 120, 200)); $g.Dispose()
+            $b.Save("$from\$n.jpg", [Drawing.Imaging.ImageFormat]::Jpeg); $b.Dispose()
+          }
+          $log = "$env:RUNNER_TEMP\drag.txt"; $env:VIEW_DRAG_LOG = $log; $env:VIEW_DRAG_WAY = ''
+          $script:pictures = @()
+          function Shot($name) {
+            try {
+              $b = New-Object Drawing.Bitmap 1024, 768; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $g.Dispose()
+              $s = New-Object Drawing.Bitmap $b, 640, 480; $m = New-Object IO.MemoryStream
+              $codec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+              $q = New-Object Drawing.Imaging.EncoderParameters 1; $q.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality), 45L
+              $s.Save($m, $codec, $q); $script:pictures += "PICTURE $name " + [Convert]::ToBase64String($m.ToArray()); $b.Dispose(); $s.Dispose()
+            } catch { "no picture $name`: $_" | Out-Host }
+          }
+          function Show-All {
+            [Hand]::Notes | Out-Host; [Hand]::Notes.Clear()
+            if (Test-Path $log) { '--- record of the program'; Get-Content $log | Out-Host; Remove-Item $log } else { 'the program was not asked for a drag' | Out-Host }
+          }
+          function Show-Pictures { [Hand]::Windows() | Out-Host; $script:pictures | Out-Host; $script:pictures = @() }
+          function Files($d) { (Get-ChildItem $d -File | Sort-Object Name | ForEach-Object Name) -join ',' }
+          $screen = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; "screen: $screen"
+          $half = 640
+          function Open-Folder($path, $like, $x, $w) {
+            Invoke-Item $path; Start-Sleep 5
+            $f = (New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.LocationURL -like $like } | Select-Object -First 1
+            if (!$f) { throw "No Explorer window for $path" }
+            $f.Left = $x; $f.Top = 0; $f.Width = $w; $f.Height = 620; [Hand]::Front([IntPtr]$f.HWND); Start-Sleep 1
+            return $f
+          }
+          function Pull($r, $name) {
+            $x = $r.X + [Math]::Min($r.Width / 2, 130); $y = $r.Y + $r.Height / 2; $tx = $screen.Width - 70; $ty = 470
+            [Hand]::To($x, $y); Start-Sleep -Milliseconds 300; [Hand]::Look("$name before"); [Hand]::Down(); [Hand]::Look("$name pressed")
+            foreach ($d in 2, 5, 9, 14, 20, 26) { [Hand]::To($x + $d, $y + $d / 2) }
+            Start-Sleep 2; [Hand]::Look("$name pulled")
+            foreach ($k in 1..25) { [Hand]::To($x + 26 + ($tx - $x - 26) * $k / 25, $y + 13 + ($ty - $y - 13) * $k / 25) }
+            Start-Sleep 1; [Hand]::To($tx + 2, $ty + 2); Start-Sleep 1; [Hand]::Look("$name over the folder"); Shot "$name-over"
+            [Hand]::Up(); Start-Sleep 1; [Hand]::Look("$name released")
+          }
+          function Wait-Files($a, $b, $why) {
+            for ($i = 0; $i -lt 20; $i++) { Start-Sleep 1; if ((Files $from) -eq $a -and (Files $to) -eq $b) { "$why`: from [$(Files $from)], to [$(Files $to)]" | Out-Host; return } }
+            throw "$why failed: from [$(Files $from)], to [$(Files $to)]"
+          }
+          $folder = Open-Folder $to '*Drag*to*' $half ($screen.Width - $half)
+
+          '--- control: Explorer to Explorer'
+          $w = Open-Folder $from '*Drag*from*' 0 $half
+          $c = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem)
+          $item = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$w.HWND).FindAll([Windows.Automation.TreeScope]::Descendants, $c) | Where-Object { $_.Current.Name -like '3*' } | Select-Object -First 1
+          Shot 'control-start'
+          $works = $false
+          if ($item) {
+            $r = $item.Current.BoundingRectangle; "3.jpg at $r"; $r.Width = [Math]::Min($r.Width, 60); Pull $r 'control'
+            for ($i = 0; $i -lt 10 -and !$works; $i++) { Start-Sleep 1; $works = (Files $to) -eq '3.jpg' }
+          }
+          [Hand]::Notes | Out-Host; [Hand]::Notes.Clear()
+          "control: from [$(Files $from)], to [$(Files $to)]"
+          if (!$works) {
+            Show-Pictures
+            '::warning::This machine cannot drag even between two Explorer windows, so dragging out of the program was not checked.'
+            exit 0
+          }
+          $script:pictures = @()
+          Get-ChildItem $to -File | Move-Item -Destination $from -Force; $w.Quit()
+
+          function Open-View($move, $sel) {
+            @{ tabs = @(@{ path = $from; title = 'Drag from'; sel = @($sel | ForEach-Object { "$from\$_" }) }); active = $from; dragMove = $move } | ConvertTo-Json -Depth 5 | ForEach-Object { [IO.File]::WriteAllText("$conf\session.json", $_) }
+            [IO.File]::WriteAllText("$conf\window.json", "{`"X`":0,`"Y`":0,`"W`":$half,`"H`":620}")
+            $p = Start-Process $exe -PassThru
+            for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.MainWindowHandle -ne 0) { break } }
+            [Hand]::Front($p.MainWindowHandle)
+            return $p
+          }
+          function Find-Photo($p, $name) {
+            $c = New-Object Windows.Automation.AndCondition (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty, $name)), (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Image))
+            return [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).FindFirst([Windows.Automation.TreeScope]::Descendants, $c)
+          }
+          function Drag-Photo($p, $name) {
+            $photo = $null
+            for ($i = 0; $i -lt 40 -and !$photo; $i++) { Start-Sleep 1; $photo = Find-Photo $p $name }
+            if (!$photo) { throw "No $name in the grid" }
+            Start-Sleep 2
+            $r = (Find-Photo $p $name).Current.BoundingRectangle; "$name at $r" | Out-Host
+            Pull $r $name
+          }
+          function Close-View($p) {
+            $p.CloseMainWindow() | Out-Null
+            if (!$p.WaitForExit(20000)) { $p | Stop-Process; throw 'Does not close after a drag' }
+          }
+          '--- the program, moving'
+          $p = Open-View $true @('1.jpg', '2.jpg')
+          Drag-Photo $p '1.jpg'
+          try { Wait-Files '3.jpg' '1.jpg,2.jpg' 'moved'; Show-All }
+          catch {
+            # Nothing is published now. Learn as much as possible from this run.
+            "$_"; Show-All; Show-Pictures
+            $p | Stop-Process -Force; Start-Sleep 2
+            foreach ($way in 'plain', 'shell') {
+              "--- other way: $way"; $env:VIEW_DRAG_WAY = $way
+              Get-ChildItem $to -File | Move-Item -Destination $from -Force
+              $p = Open-View $true @('1.jpg', '2.jpg')
+              try { Drag-Photo $p '1.jpg'; Start-Sleep 5 } catch { "$_" }
+              "from [$(Files $from)], to [$(Files $to)]"; Show-All
+              $p | Stop-Process -Force; Start-Sleep 2
+            }
+            throw 'Dragging failed'
+          }
+          $left = $false
+          for ($i = 0; $i -lt 20 -and !$left; $i++) { Start-Sleep 1; $left = !(Find-Photo $p '1.jpg') }
+          if (!$left) { throw 'The grid still shows the moved photo' }
+          if (!(Find-Photo $p '3.jpg')) { throw 'The grid lost the other photo' }
+          'the grid follows'
+          Close-View $p
+          '--- the program, copying'
+          $p = Open-View $false @()
+          Drag-Photo $p '3.jpg'
+          try { Wait-Files '3.jpg' '1.jpg,2.jpg,3.jpg' 'copied' } finally { Show-All }
+          Close-View $p
+          $folder.Quit()
