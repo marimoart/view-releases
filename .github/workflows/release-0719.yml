@@ -1,0 +1,128 @@
+name: MARIMOART View 0.7.19
+on:
+  push:
+    branches: [main]
+    paths: ['dist/v0.7.19/READY']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check installer, in-place replacement and restart
+        working-directory: dist/v0.7.19
+        run: |
+          $setup = (Resolve-Path MARIMOART-View-Setup-0.7.19-x64.exe).Path
+          if ((Get-FileHash $setup).Hash -ne '87d2aba1fc4a166332a65f69639db351eb3b6aaee3c3f47f0a69ca92691aef21') { throw 'Checksum' }
+          $install = "$env:LOCALAPPDATA\Programs\MARIMOART View"
+          foreach ($mode in '/UPDATE','/CLOSE','/UPDATE') {
+            $p = Start-Process $setup -ArgumentList "/S $mode" -PassThru
+            if (!$p.WaitForExit(60000) -or $p.ExitCode -ne 0) { throw 'Install failed' }
+            if ((Get-FileHash "$install\View.exe").Hash -ne '68ebf6504b31fb8600beea39ca39b7839cafd74e37e332c3477202effe45e402') { throw 'View.exe mismatch' }
+            if ((Get-FileHash "$install\turbojpeg.dll").Hash -ne '6a6b7479e15d06ae1f2d67cd8899416c9450ef7e2b9efbbbee4185e43228cba6') { throw 'Decoder mismatch' }
+            Start-Sleep 4
+            if ($mode -eq '/CLOSE') {
+              if (Get-Process -Name View -ErrorAction SilentlyContinue) { throw 'Unexpected restart' }
+              continue
+            }
+            $view = Get-Process -Name View -ErrorAction Stop | Where-Object Path -eq "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+            if (!$view) { throw 'Restart failed' }
+            $view | Stop-Process
+            Start-Sleep 2
+          }
+      - name: Check that the window returns to its place
+        run: |
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public struct R { public int L, T, Rt, B; }
+          public static class Win {
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+            [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+          }
+          '@
+          $file = "$env:LOCALAPPDATA\MARIMOART View\window.json"
+          $exe = "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe"
+          function Open-View {
+            $p = Start-Process $exe -PassThru
+            for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.MainWindowHandle -ne 0) { break } }
+            if ($p.MainWindowHandle -eq 0) { throw 'No window' }
+            Start-Sleep 4
+            return $p
+          }
+          function Where-View($p) {
+            $r = New-Object R; [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+            return "$($r.L),$($r.T),$($r.Rt - $r.L),$($r.B - $r.T),$([Win]::IsZoomed($p.MainWindowHandle))"
+          }
+          function Close-View($p) {
+            $p.CloseMainWindow() | Out-Null
+            if (!$p.WaitForExit(20000)) { $p | Stop-Process; throw 'Does not close' }
+          }
+          if (Test-Path $file) { Remove-Item $file }
+          $p = Open-View; "first start: $(Where-View $p)"
+          [Win]::SetWindowPos($p.MainWindowHandle, 0, 40, 30, 800, 560, 20) | Out-Null; Start-Sleep 1
+          Close-View $p; Get-Content $file
+          $p = Open-View; $now = Where-View $p; "moved: $now"
+          if ($now -ne '40,30,800,560,False') { throw 'Place is lost' }
+          [Win]::ShowWindow($p.MainWindowHandle, 3) | Out-Null; Start-Sleep 1
+          Close-View $p; Get-Content $file
+          $p = Open-View; $now = Where-View $p; "maximized: $now"
+          if (!$now.EndsWith('True')) { throw 'Not maximized' }
+          [Win]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; Start-Sleep 1
+          $now = Where-View $p; "restored: $now"
+          if ($now -ne '40,30,800,560,False') { throw 'Size before maximizing is lost' }
+          Close-View $p
+          '{"X":9000,"Y":9000,"W":700,"H":500}' | Set-Content $file
+          $p = Open-View; $now = Where-View $p; "monitor gone: $now"
+          $n = $now.Split(',')
+          if ([int]$n[0] -lt 0 -or [int]$n[0] -gt 400 -or [int]$n[1] -lt 0 -or [int]$n[1] -gt 400 -or $n[2] -ne '700') { throw 'Window is not on the screen' }
+          Close-View $p
+      - name: Put a stand-in for Photoshop
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Stand in'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $dir 'Photoshop.exe') -TypeDefinition 'using System; using System.IO; class P { static void Main(string[] a) { File.WriteAllText(Environment.GetEnvironmentVariable("VIEW_STANDIN"), String.Join("\n", a) + "\n"); } }'
+          foreach ($v in @(@('90.0', $dir), @('200.0', ($dir + '\')), @('210.0', 'C:\Gone\'))) {
+            $key = "HKLM:\SOFTWARE\Adobe\Photoshop\$($v[0])"
+            New-Item -Force $key | Out-Null
+            New-ItemProperty $key -Name ApplicationPath -Value $v[1] | Out-Null
+          }
+      - name: Check file operations on Windows
+        env:
+          VIEW_STANDIN: ${{ runner.temp }}\opened.txt
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'report.txt'
+          $p = Start-Process "$env:LOCALAPPDATA\Programs\MARIMOART View\View.exe" -ArgumentList '--self-test',"`"$report`"" -PassThru
+          if (!$p.WaitForExit(60000)) { $p | Stop-Process; throw 'Self-check hangs' }
+          Get-Content $report -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw 'Self-check failed' }
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: dist/v0.7.19
+        run: |
+          set -euo pipefail
+          echo "36b3fdcbe5b75ba7092f8da7c076737a7a259abdc9fb8a0f99d898899e75aced  MARIMOART-View-0.7.19-macOS-Universal.zip" | sha256sum -c -
+          echo "87d2aba1fc4a166332a65f69639db351eb3b6aaee3c3f47f0a69ca92691aef21  MARIMOART-View-Setup-0.7.19-x64.exe" | sha256sum -c -
+          echo "cd942e94fceffe36d2c0c5747871789c676163f3a32d373502db232ac6fee2b1  MARIMOART-View-0.7.19-macOS-Universal.dmg" | sha256sum -c -
+          unzip -t MARIMOART-View-0.7.19-macOS-Universal.zip
+          if gh release view v0.7.19 --repo "$GITHUB_REPOSITORY" >/dev/null; then exit 0; fi
+          gh release create v0.7.19 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MARIMOART View 0.7.19" --latest --notes-file READY MARIMOART-View-0.7.19-macOS-Universal.dmg MARIMOART-View-Setup-0.7.19-x64.exe MARIMOART-View-0.7.19-macOS-Universal.zip
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name, (.assets[] | [.name,.size,.digest,.browser_download_url])'
+
